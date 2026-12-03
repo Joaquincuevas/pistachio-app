@@ -275,7 +275,14 @@ export function Horario() {
     show(`Horario ${next.index + 1} de ${sols.length}`);
   };
 
-  const exportItems: ScheduleItem[] = selected;
+  const exportItems: ScheduleItem[] = selected.map((c) => ({
+    code: c.code,
+    colorKey: c.key,
+    title: c.title,
+    badge: c.badge,
+    credits: c.credits,
+    section: c.section,
+  }));
 
   const copyNrc = async (section: Section, label: string) => {
     if (!section.hasNrc) {
@@ -306,10 +313,15 @@ export function Horario() {
     show('Calendario descargado. Ábrelo para importarlo a tu app de calendario.');
   };
 
-  const downloadImage = () => {
-    const canvas = renderScheduleCanvas(exportItems, offering.label);
-    downloadCanvasPng(canvas, `horario-${offering.term || 'pistachio'}.png`);
-    show('Imagen del horario descargada.');
+  const downloadImage = async () => {
+    try {
+      // Espera a las tipografías: si no, el lienzo se dibuja con la fuente de respaldo.
+      const canvas = await renderScheduleCanvas(exportItems, offering.label);
+      downloadCanvasPng(canvas, `horario-${offering.term || 'pistachio'}.png`);
+      show('Imagen del horario descargada.');
+    } catch {
+      show('No se pudo generar la imagen.', 'error');
+    }
   };
 
   return (
