@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CalendarDays,
@@ -6,27 +6,38 @@ import {
   Check,
   Copy,
   ImageDown,
+  Info,
   Plus,
   RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
+import { NoMatchReport } from '@/components/schedule/NoMatchReport';
 import { WeekGrid } from '@/components/schedule/WeekGrid';
 import { ScheduleUpload } from '@/components/schedule/ScheduleUpload';
 import { PageTransition } from '@/components/ui/PageTransition';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useActivePlan } from '@/hooks/useActivePlan';
+import { useScheduleMatch } from '@/hooks/useScheduleMatch';
 import { adviceFor, analyzePlan, eligibleCourses, type Term } from '@/lib/advisor';
 import {
-  buildAutoSchedule,
   DAYS_SHORT,
   listOfferedCourses,
   minutesToHHMM,
-  offeredCountForPlan,
+  sectionHasClass,
   sectionsConflict,
   type Section,
 } from '@/lib/schedule';
+import { buildNoMatchReport } from '@/lib/scheduleMatch';
+import {
+  buildSolverCourses,
+  nextSolution,
+  selectionSignature,
+  solutionToSelection,
+  solveSchedule,
+} from '@/lib/scheduleSolver';
+import { displayTitle, normalizeTitle } from '@/lib/scheduleText';
 import {
   buildIcs,
   buildNrcCsv,
@@ -66,15 +77,24 @@ export function Horario() {
   const [adding, setAdding] = useState(false);
   const [query, setQuery] = useState('');
   const built = useRef(false);
+  const cursor = useRef(0);
+
+  // Cruce malla ↔ Excel y mejores combinaciones sin topes (se recalculan solo si cambian los datos).
+  const match = useScheduleMatch(plan, offering);
+  const solved = useMemo(
+    () => (plan && match ? solveSchedule(buildSolverCourses(plan, statuses, match, term)) : null),
+    [plan, match, statuses, term],
+  );
 
   // Al cargar por primera vez un horario, propone un armado automático sin topes.
   useEffect(() => {
-    if (plan && offering && !built.current && Object.keys(selection).length === 0) {
+    if (solved && !built.current && Object.keys(selection).length === 0) {
       built.current = true;
-      const auto = buildAutoSchedule(plan, statuses, offering, term);
-      setSelection(Object.fromEntries(auto.courses.map((c) => [c.code, c.section.nrc])));
+      cursor.current = 0;
+      const first = solved.solutions[0];
+      if (first) setSelection(solutionToSelection(first));
     }
-  }, [plan, offering, selection, statuses, term, setSelection]);
+  }, [solved, selection, setSelection]);
 
   if (loading) {
     return (
@@ -108,82 +128,158 @@ export function Horario() {
     );
   }
 
+  if (!match) return null;
+
+  // Clave de selección de un código del horario: el id del ramo de la malla que
+  // cubre (ING1201 puede cubrir al ING1205 de otro plan); los electivos y los
+  // ramos fuera de la malla se guardan por su propio código.
+  const keyForCode = (code: string) => {
+    const c = match.courseForCode(code);
+    return c && !c.isSlot ? c.id : code;
+  };
+
   // ─── Derivados de la selección actual ───
   const selected = Object.entries(selection)
-    .map(([code, nrc]) => {
-      const options = offering.byCourse[code] ?? [];
-      const section = options.find((s) => s.nrc === nrc) ?? options[0];
-      const planCourse = plan.courses.find((c) => c.id === code);
-      return section
-        ? {
-            code,
-            title: planCourse?.name ?? section.title,
-            credits: planCourse?.credits ?? 0,
-            section,
-            options,
-          }
-        : null;
+    .map(([key, nrc]) => {
+      const m = match.byCourseId.get(key);
+      const options = m && m.sections.length > 0 ? m.sections : (match.byCode[key] ?? []);
+      const section = match.byNrc.get(nrc) ?? options[0];
+      if (!section) return null;
+      const planCourse = m?.course ?? match.courseForCode(key);
+      // Un cupo de electivo se muestra con el nombre del ramo real que lo llena.
+      const shown = displayTitle(section.title);
+      const useCourseName = planCourse && !planCourse.isSlot;
+      return {
+        key,
+        code: section.code,
+        title: useCourseName ? planCourse.name : shown.name,
+        badge: shown.badge,
+        credits: planCourse?.credits ?? 0,
+        section,
+        options,
+        noClass: !sectionHasClass(section),
+      };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null);
 
   const totalSct = selected.reduce((sum, c) => sum + c.credits, 0);
 
   // Ramos que se pisan entre sí.
-  const conflictCodes = new Set<string>();
+  const conflictKeys = new Set<string>();
   for (let i = 0; i < selected.length; i++) {
     for (let j = i + 1; j < selected.length; j++) {
       if (sectionsConflict(selected[i].section, selected[j].section)) {
-        conflictCodes.add(selected[i].code);
-        conflictCodes.add(selected[j].code);
+        conflictKeys.add(selected[i].key);
+        conflictKeys.add(selected[j].key);
       }
     }
   }
 
-  const gridItems = selected.map((c) => ({ code: c.code, short: c.code, section: c.section }));
+  const gridItems = selected.map((c) => ({ code: c.key, short: c.code, section: c.section }));
 
   const advice = analyzePlan(plan, statuses, term);
+  const report = buildNoMatchReport(match, statuses, term);
 
-  // Ramos elegibles según la malla que se dictan y aún no están en la selección.
-  const addable = eligibleCourses(advice).filter(
-    (a) => offering.byCourse[a.course.id]?.length && !selection[a.course.id],
-  );
+  // Sugeridos: ramos elegibles según la malla que se dictan y aún no están elegidos.
+  // Un cupo de electivo se expande a los electivos reales de tu especialidad.
+  const suggestions: {
+    key: string;
+    code: string;
+    title: string;
+    badge: string | null;
+    credits: number;
+    first: Section;
+  }[] = [];
+  const seen = new Set<string>();
+  let electiveCount = 0;
+  for (const a of eligibleCourses(advice)) {
+    const m = match.byCourseId.get(a.course.id);
+    if (!m || m.sections.length === 0) continue;
+    if (m.kind === 'elective') {
+      for (const code of m.codes) {
+        if (selection[code] || seen.has(code) || electiveCount >= 5) continue;
+        const first = match.byCode[code][0];
+        const d = displayTitle(first.title);
+        seen.add(code);
+        electiveCount += 1;
+        suggestions.push({ key: code, code, title: d.name, badge: d.badge, credits: a.course.credits, first });
+      }
+    } else if (!selection[a.course.id]) {
+      suggestions.push({
+        key: a.course.id,
+        code: m.sections[0].code,
+        title: a.course.name,
+        badge: null,
+        credits: a.course.credits,
+        first: m.sections[0],
+      });
+    }
+  }
 
-  // Búsqueda libre sobre TODO el horario subido: los cupos "slot" de la malla
-  // (Electivo, Minor, Concentración Tecnológica…) se satisfacen con cualquier
-  // ramo real del horario cuyo código no coincide con el id del slot, así que
-  // el matching exacto de "addable" nunca los va a encontrar. Esto también
-  // cubre minors dictados por otra facultad, que ni siquiera están en la malla.
-  const q = query.trim().toLowerCase();
-  const browsable = listOfferedCourses(offering)
-    .filter((c) => !selection[c.code])
-    .filter((c) => !q || c.title.toLowerCase().includes(q) || c.code.toLowerCase().includes(q))
+  // Búsqueda libre sobre TODO el horario que aplica a tu plan: los cupos "slot" de la
+  // malla (Minor, Concentración Tecnológica…) se satisfacen con cualquier ramo real
+  // cuyo código no coincide con el id del slot, y hay minors de otras facultades que
+  // ni siquiera están en la malla.
+  const q = normalizeTitle(query);
+  const browsable = listOfferedCourses(match.byCode)
+    .filter((c) => !selection[keyForCode(c.code)])
     .map((c) => {
-      const planCourse = plan.courses.find((pc) => pc.id === c.code);
+      const planCourse = match.courseForCode(c.code);
+      const d = displayTitle(c.title);
       const a = planCourse ? adviceFor(advice, planCourse.id) : undefined;
       const status = planCourse ? (statuses[planCourse.id] ?? 'pending') : 'pending';
       return {
         code: c.code,
-        title: planCourse?.name ?? c.title,
+        title: planCourse && !planCourse.isSlot ? planCourse.name : d.name,
+        badge: d.badge,
         credits: planCourse?.credits ?? null,
-        inPlan: Boolean(planCourse),
         status,
         blocked: Boolean(a && !a.eligible),
+        noClass: !match.byCode[c.code].some(sectionHasClass),
       };
     })
+    .filter((c) => !q || normalizeTitle(c.title).includes(q) || c.code.includes(query.trim().toUpperCase()))
     .filter((c) => c.status !== 'completed' && c.status !== 'in-progress')
+    .sort((a, b) => a.title.localeCompare(b.title))
     .slice(0, 40);
 
+  const addCode = (code: string) => {
+    const first = match.byCode[code]?.[0];
+    if (!first) return;
+    pickSection(keyForCode(code), first.nrc);
+  };
+
+  // «Rearmar» rota entre las mejores combinaciones sin topes en vez de repetir la misma.
   const rebuild = () => {
-    const auto = buildAutoSchedule(plan, statuses, offering, term);
-    setSelection(Object.fromEntries(auto.courses.map((c) => [c.code, c.section.nrc])));
+    const sols = solved?.solutions ?? [];
+    if (sols.length === 0) {
+      show('No encontré ramos para armar un horario sin topes.', 'error');
+      return;
+    }
+    const current = selectionSignature(selection);
+    const at = sols.findIndex((s) => s.signature === current);
+    const next = nextSolution(sols, at >= 0 ? at : cursor.current, current);
+    if (!next) return;
+    if (next.solution.signature === current) {
+      show('Es la única combinación sin topes con los ramos que puedes tomar.');
+      return;
+    }
+    cursor.current = next.index;
+    setSelection(solutionToSelection(next.solution));
+    show(`Horario ${next.index + 1} de ${sols.length}`);
   };
 
   const exportItems: ScheduleItem[] = selected;
 
-  const copyNrc = async (nrc: string, label: string) => {
+  const copyNrc = async (section: Section, label: string) => {
+    if (!section.hasNrc) {
+      show('Este ramo aún no tiene NRC asignado en el horario.', 'error');
+      return;
+    }
+    const nrcs = [section.nrc, ...section.extraNrcs].join(', ');
     try {
-      await copyToClipboard(nrc);
-      show(`NRC ${nrc} copiado (${label}).`);
+      await copyToClipboard(nrcs);
+      show(`NRC ${nrcs} copiado (${label}).`);
     } catch {
       show('No se pudo copiar. Cópialo manualmente.', 'error');
     }
@@ -217,7 +313,7 @@ export function Horario() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-text-primary">Toma de ramos</h1>
           <p className="mt-1 text-sm text-text-secondary">
-            {offering.label} · {offeredCountForPlan(plan, offering)} ramos de tu plan se dictan
+            {offering.label} · {match.offeredCount} ramos de tu plan se dictan
           </p>
         </div>
         <div className="flex gap-2">
@@ -240,7 +336,7 @@ export function Horario() {
           <span className="text-text-secondary"> · {totalSct} SCT</span>
         </div>
         <div className="flex items-center gap-2">
-          {conflictCodes.size > 0 ? (
+          {conflictKeys.size > 0 ? (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-danger-light px-2.5 py-1 text-xs font-medium text-danger">
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
               Hay topes de horario
@@ -309,10 +405,10 @@ export function Horario() {
           </p>
         )}
         {selected.map((c) => {
-          const conflict = conflictCodes.has(c.code);
+          const conflict = conflictKeys.has(c.key);
           return (
             <div
-              key={c.code}
+              key={c.key}
               className={cn(
                 'rounded-card border bg-card p-4',
                 conflict ? 'border-danger/50' : 'border-border',
@@ -322,23 +418,28 @@ export function Horario() {
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold text-text-primary">{c.title}</p>
                   <p className="text-xs text-text-secondary">
+                    {c.badge && (
+                      <span className="mr-1.5 rounded-full bg-beige-light px-1.5 py-0.5 text-[10px] font-medium text-text-secondary">
+                        {c.badge}
+                      </span>
+                    )}
                     {c.code} · {c.credits} SCT · Sección {c.section.section}
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => copyNrc(c.section.nrc, c.title)}
+                    onClick={() => copyNrc(c.section, c.title)}
                     aria-label={`Copiar NRC de ${c.title}`}
-                    title={`Copiar NRC ${c.section.nrc}`}
+                    title={c.section.hasNrc ? `Copiar NRC ${c.section.nrc}` : 'Sin NRC asignado'}
                     className="flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium text-text-secondary hover:bg-surface hover:text-accent-hover"
                   >
                     <Copy className="h-3.5 w-3.5" aria-hidden />
-                    {c.section.nrc}
+                    {c.section.hasNrc ? c.section.nrc : 'Sin NRC'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => removeCourse(c.code)}
+                    onClick={() => removeCourse(c.key)}
                     aria-label={`Quitar ${c.title}`}
                     className="flex h-7 w-7 items-center justify-center rounded-full text-text-secondary hover:bg-surface"
                   >
@@ -348,17 +449,24 @@ export function Horario() {
               </div>
 
               <p className="mt-2 text-xs text-text-secondary">{sectionSummary(c.section)}</p>
+              {c.noClass && (
+                <p className="mt-2 flex items-start gap-1.5 rounded-btn bg-beige-light px-2.5 py-1.5 text-xs text-text-secondary">
+                  <Info className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden />
+                  El horario solo publica laboratorio/taller para este ramo, sin clase. Confírmalo con tu escuela.
+                </p>
+              )}
 
               {c.options.length > 1 && (
                 <select
                   value={c.section.nrc}
-                  onChange={(e) => pickSection(c.code, e.target.value)}
+                  onChange={(e) => pickSection(c.key, e.target.value)}
                   aria-label={`Cambiar sección de ${c.title}`}
                   className="mt-3 w-full rounded-btn border border-border bg-card px-3 py-2 text-xs text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
                 >
                   {c.options.map((s) => (
                     <option key={s.nrc} value={s.nrc}>
-                      Sección {s.section} — {sectionSummary(s)}
+                      {new Set(c.options.map((o) => o.code)).size > 1 ? `${s.code} · ` : ''}Sección {s.section} —{' '}
+                      {sectionSummary(s)}
                     </option>
                   ))}
                 </select>
@@ -377,7 +485,7 @@ export function Horario() {
             className="inline-flex items-center gap-2 rounded-btn border border-border bg-card px-3.5 py-2 text-sm font-medium text-text-primary transition-colors hover:border-accent/40"
           >
             <Plus className="h-4 w-4" aria-hidden />
-            Agregar ramo {addable.length > 0 && `(${addable.length} sugeridos)`}
+            Agregar ramo {suggestions.length > 0 && `(${suggestions.length} sugeridos)`}
           </button>
         ) : (
           <div className="rounded-card border border-border bg-card p-3">
@@ -397,37 +505,33 @@ export function Horario() {
             </div>
 
             {/* Sugeridos según la malla (elegibles y sin topes evidentes) */}
-            {!q && addable.length > 0 && (
+            {!q && suggestions.length > 0 && (
               <div className="mt-2">
                 <p className="px-1 text-[11px] font-medium uppercase tracking-wide text-text-tertiary">
                   Sugeridos según tu malla
                 </p>
                 <div className="mt-1 flex flex-col gap-1">
-                  {addable.map((a) => {
-                    const first = offering.byCourse[a.course.id][0];
-                    return (
-                      <button
-                        key={a.course.id}
-                        type="button"
-                        onClick={() => {
-                          pickSection(a.course.id, first.nrc);
-                          setAdding(false);
-                          setQuery('');
-                        }}
-                        className="flex items-center justify-between gap-3 rounded-btn px-3 py-2 text-left hover:bg-surface"
-                      >
-                        <span className="min-w-0">
-                          <span className="block truncate text-sm text-text-primary">
-                            {a.course.name}
-                          </span>
-                          <span className="block text-xs text-text-secondary">
-                            {a.course.id} · {a.course.credits} SCT
-                          </span>
+                  {suggestions.map((a) => (
+                    <button
+                      key={a.key}
+                      type="button"
+                      onClick={() => {
+                        pickSection(a.key, a.first.nrc);
+                        setAdding(false);
+                        setQuery('');
+                      }}
+                      className="flex items-center justify-between gap-3 rounded-btn px-3 py-2 text-left hover:bg-surface"
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm text-text-primary">{a.title}</span>
+                        <span className="block text-xs text-text-secondary">
+                          {a.badge && <span className="mr-1.5 font-medium">{a.badge} ·</span>}
+                          {a.code} · {a.credits} SCT
                         </span>
-                        <Plus className="h-4 w-4 shrink-0 text-accent" aria-hidden />
-                      </button>
-                    );
-                  })}
+                      </span>
+                      <Plus className="h-4 w-4 shrink-0 text-accent" aria-hidden />
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -463,8 +567,7 @@ export function Horario() {
                       key={c.code}
                       type="button"
                       onClick={() => {
-                        const first = offering.byCourse[c.code][0];
-                        pickSection(c.code, first.nrc);
+                        addCode(c.code);
                         setAdding(false);
                         setQuery('');
                       }}
@@ -473,8 +576,10 @@ export function Horario() {
                       <span className="min-w-0">
                         <span className="block truncate text-sm text-text-primary">{c.title}</span>
                         <span className="block text-xs text-text-secondary">
+                          {c.badge && <span className="mr-1.5 font-medium">{c.badge} ·</span>}
                           {c.code} · {c.credits != null ? `${c.credits} SCT` : 'fuera de tu malla'}
                           {c.blocked && ' · requisitos pendientes'}
+                          {c.noClass && ' · solo laboratorio'}
                         </span>
                       </span>
                       <Plus className="h-4 w-4 shrink-0 text-accent" aria-hidden />
@@ -486,6 +591,8 @@ export function Horario() {
           </div>
         )}
       </div>
+
+      <NoMatchReport report={report} onAddCode={addCode} />
 
       <p className="mt-6 text-xs leading-relaxed text-text-tertiary">
         El horario se procesa en tu dispositivo a partir del Excel oficial. Verifica siempre los

@@ -1,5 +1,3 @@
-import type { CourseStatus, Plan } from '@/types';
-import { analyzePlan, eligibleCourses, type Term } from './advisor';
 import { stripAccents } from './scheduleText';
 
 /**
@@ -342,83 +340,17 @@ export interface OfferedCourse {
 }
 
 /**
- * Todos los ramos que aparecen en el horario subido (un registro por código),
- * sin filtrar por la malla del alumno. Sirve para la búsqueda libre: minors y
- * otros cupos "slot" se satisfacen con un ramo real cuyo código no calza con el
- * id del slot (ELE1, MINOR2…).
+ * Todos los ramos del horario (un registro por código), sin filtrar por la
+ * malla del alumno. Sirve para la búsqueda libre: minors y otros cupos "slot"
+ * se satisfacen con un ramo real cuyo código no calza con el id del slot.
  */
-export function listOfferedCourses(offering: Offering): OfferedCourse[] {
-  return Object.entries(offering.byCourse)
+export function listOfferedCourses(byCode: Record<string, Section[]>): OfferedCourse[] {
+  return Object.entries(byCode)
     .map(([code, sections]) => ({ code, title: sections[0]?.title ?? code }))
     .sort((a, b) => a.title.localeCompare(b.title));
 }
 
 // ─── Legado (se retira en los commits siguientes) ──────────────────
-
-export interface ScheduledCourse {
-  code: string;
-  title: string;
-  credits: number;
-  section: Section;
-  /** Otras secciones del mismo ramo, para poder cambiar. */
-  options: Section[];
-}
-
-export interface AutoSchedule {
-  courses: ScheduledCourse[];
-  totalSct: number;
-  /** Ramos elegibles y ofrecidos que no cupieron sin tope de horario. */
-  unschedulable: { code: string; title: string }[];
-}
-
-/**
- * Arma automáticamente un horario sin topes: toma los ramos que el alumno puede
- * y que de verdad se dictan (según el Excel), priorizados por cuánto desbloquean,
- * y elige para cada uno una sección que no choque con las ya agregadas.
- */
-export function buildAutoSchedule(
-  plan: Plan,
-  statuses: Record<string, CourseStatus>,
-  offering: Offering,
-  term: Term,
-  maxSct = 30,
-): AutoSchedule {
-  const advice = eligibleCourses(analyzePlan(plan, statuses, term));
-  const courses: ScheduledCourse[] = [];
-  const unschedulable: { code: string; title: string }[] = [];
-  const chosen: Section[] = [];
-  let totalSct = 0;
-
-  for (const a of advice) {
-    const options = offering.byCourse[a.course.id];
-    if (!options || options.length === 0) continue; // no se dicta el próximo semestre
-    if (totalSct + a.course.credits > maxSct) continue;
-
-    const withMeetings = options.filter((s) => s.meetings.length > 0);
-    const pool = withMeetings.length > 0 ? withMeetings : options;
-    const pick = pool.find((s) => !conflictsWith(s, chosen));
-    if (!pick) {
-      unschedulable.push({ code: a.course.id, title: a.course.name });
-      continue;
-    }
-    courses.push({
-      code: a.course.id,
-      title: a.course.name,
-      credits: a.course.credits,
-      section: pick,
-      options: pool,
-    });
-    chosen.push(pick);
-    totalSct += a.course.credits;
-  }
-
-  return { courses, totalSct, unschedulable };
-}
-
-/** Cuántos ramos del plan del alumno se dictan el próximo semestre. */
-export function offeredCountForPlan(plan: Plan, offering: Offering): number {
-  return plan.courses.filter((c) => !c.isSlot && offering.byCourse[c.id]?.length).length;
-}
 
 // ─── Colores compartidos (grilla e imagen exportada) ─────────────
 

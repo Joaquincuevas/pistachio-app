@@ -2,6 +2,7 @@ import type { CourseStatus, Plan } from '@/types';
 import { analyzePlan, eligibleCourses, type Term } from './advisor';
 import { conflictsWith, type Section } from './schedule';
 import type { MatchResult } from './scheduleMatch';
+import { displayTitle } from './scheduleText';
 
 /**
  * Armado de horario sin topes por backtracking sobre secciones.
@@ -283,4 +284,56 @@ export function buildSolverCourses(
 /** Selección `{ clave → NRC }` de una solución, lista para el store. */
 export function solutionToSelection(solution: ScheduleSolution): Record<string, string> {
   return Object.fromEntries(solution.picks.map((p) => [p.key, p.section.nrc]));
+}
+
+// ─── Armado completo desde la malla ──────────────────────────────
+
+export interface ScheduledCourse {
+  /** Clave de selección (id del ramo, o código del electivo elegido). */
+  code: string;
+  title: string;
+  credits: number;
+  section: Section;
+  /** Otras secciones del mismo ramo, para poder cambiar. */
+  options: Section[];
+}
+
+export interface AutoSchedule {
+  courses: ScheduledCourse[];
+  totalSct: number;
+  /** Ramos elegibles y ofrecidos que no cupieron sin tope de horario. */
+  unschedulable: { code: string; title: string }[];
+  /** Todas las combinaciones sin topes encontradas, de mejor a peor. */
+  solutions: ScheduleSolution[];
+}
+
+/**
+ * Arma el horario del próximo semestre cruzando malla y Excel: toma los ramos
+ * elegibles que de verdad se dictan y elige la mejor combinación sin topes.
+ * `pick` escoge cuál de las soluciones usar (0 = la mejor).
+ */
+export function buildAutoSchedule(
+  plan: Plan,
+  statuses: Record<string, CourseStatus>,
+  match: MatchResult,
+  term: Term,
+  maxSct = 30,
+  pick = 0,
+): AutoSchedule {
+  const candidates = buildSolverCourses(plan, statuses, match, term);
+  const { solutions, unschedulable } = solveSchedule(candidates, { maxSct });
+  const best = solutions[pick % Math.max(solutions.length, 1)];
+  const courses: ScheduledCourse[] = (best?.picks ?? []).map((p) => ({
+    code: p.key,
+    title: p.course.slot ? displayTitle(p.section.title).name : p.course.title,
+    credits: p.course.credits,
+    section: p.section,
+    options: p.course.options,
+  }));
+  return {
+    courses,
+    totalSct: best?.totalSct ?? 0,
+    unschedulable: unschedulable.map((u) => ({ code: u.key, title: u.title })),
+    solutions,
+  };
 }

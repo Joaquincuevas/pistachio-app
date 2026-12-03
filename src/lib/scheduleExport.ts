@@ -25,12 +25,21 @@ export interface ScheduleItem {
 
 /** Lista de NRC uno por línea, con el ramo al lado, lista para pegar/leer. */
 export function buildNrcList(items: ScheduleItem[]): string {
-  return items.map((it) => `${it.section.nrc}  ·  ${it.title} (Sección ${it.section.section})`).join('\n');
+  return items
+    .filter((it) => it.section.hasNrc)
+    .map(
+      (it) =>
+        `${[it.section.nrc, ...it.section.extraNrcs].join(', ')}  ·  ${it.title} (Sección ${it.section.section})`,
+    )
+    .join('\n');
 }
 
 /** Solo los números de NRC, separados por coma (para pegar en Banner). */
 export function buildNrcCsv(items: ScheduleItem[]): string {
-  return items.map((it) => it.section.nrc).join(', ');
+  return items
+    .filter((it) => it.section.hasNrc)
+    .flatMap((it) => [it.section.nrc, ...it.section.extraNrcs])
+    .join(', ');
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
