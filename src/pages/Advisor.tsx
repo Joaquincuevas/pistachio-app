@@ -23,7 +23,9 @@ import {
 } from '@/lib/advisor';
 import { SUGGESTIONS, understand, type Intent, type NluResult } from '@/lib/nlu';
 import { loadIntentModel } from '@/lib/intentModel';
-import { buildAutoSchedule, DAYS_SHORT, minutesToHHMM, type Section } from '@/lib/schedule';
+import { DAYS_SHORT, minutesToHHMM, type Section } from '@/lib/schedule';
+import { buildAutoSchedule } from '@/lib/scheduleSolver';
+import { useScheduleMatch } from '@/hooks/useScheduleMatch';
 import { buildNrcCsv, copyToClipboard, type ScheduleItem } from '@/lib/scheduleExport';
 import { useThemeStore } from '@/stores/useThemeStore';
 import { cn, computeProgress } from '@/lib/utils';
@@ -133,6 +135,8 @@ export function Advisor() {
   const showToast = useToastStore((s) => s.show);
   const navigate = useNavigate();
   const statuses = plan ? (progressMap[plan.id] ?? EMPTY) : EMPTY;
+  // Cruce malla ↔ horario: calza por código, equivalencia entre planes, título y electivos.
+  const match = useScheduleMatch(plan, offering);
 
   const [term, setTerm] = useState<Term>(() => defaultTerm());
   const [messages, setMessages] = useState<Message[]>([]);
@@ -211,8 +215,8 @@ export function Advisor() {
   const answerRecommend = () => {
     // Con el horario oficial cargado, damos la toma de ramos "de verdad":
     // cruzamos malla + Excel y armamos una carga sin topes, con NRC y horario.
-    if (offering) {
-      const auto = buildAutoSchedule(plan, statuses, offering, term);
+    if (offering && match) {
+      const auto = buildAutoSchedule(plan, statuses, match, term);
       if (auto.courses.length > 0) {
         const items: ScheduleItem[] = auto.courses.map((c) => ({
           code: c.code,
@@ -402,7 +406,7 @@ export function Advisor() {
       return;
     }
     if (a?.eligible) {
-      const sections = offering?.byCourse[course.id];
+      const sections = match?.byCourseId.get(course.id)?.sections;
       push(
         'bot',
         <div>
@@ -557,7 +561,7 @@ export function Advisor() {
       );
       return;
     }
-    const sections = offering.byCourse[course.id];
+    const sections = match?.byCourseId.get(course.id)?.sections;
     if (!sections || sections.length === 0) {
       push(
         'bot',
@@ -639,7 +643,7 @@ export function Advisor() {
       );
       return;
     }
-    const sections = offering.byCourse[course.id];
+    const sections = match?.byCourseId.get(course.id)?.sections;
     if (!sections || sections.length === 0) {
       push(
         'bot',

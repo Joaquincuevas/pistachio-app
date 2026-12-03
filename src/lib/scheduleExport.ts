@@ -1,12 +1,6 @@
-import {
-  buildColorMap,
-  DAYS_SHORT,
-  meetingTypeLabel,
-  minutesToHHMM,
-  SCHEDULE_PALETTE,
-  type Offering,
-  type Section,
-} from './schedule';
+import { DAYS, meetingKind, meetingTypeLabel, type Offering, type Section } from './schedule';
+import { blockLayout, meetingTypeShort, timeRange, visibleRange, type TimeRange } from './scheduleBlock';
+import { assignColors, blockPaint, SCHEDULE_PALETTE } from './scheduleColors';
 
 /**
  * Exportar el horario armado: copiar los NRC para la toma de ramos real,
@@ -15,22 +9,37 @@ import {
  */
 
 export interface ScheduleItem {
+  /** Código del ramo en el horario (ICC5105). */
   code: string;
+  /** Nombre legible, sin «ELECTIVO N ICC:». */
   title: string;
   credits: number;
   section: Section;
+  /** «Electivo ICC» cuando el ramo es un electivo. */
+  badge?: string | null;
+  /** Clave de color: la misma que usa la grilla. Por defecto, el código. */
+  colorKey?: string;
 }
 
 // ─── Copiar NRC ───────────────────────────────────────────────────
 
 /** Lista de NRC uno por línea, con el ramo al lado, lista para pegar/leer. */
 export function buildNrcList(items: ScheduleItem[]): string {
-  return items.map((it) => `${it.section.nrc}  ·  ${it.title} (Sección ${it.section.section})`).join('\n');
+  return items
+    .filter((it) => it.section.hasNrc)
+    .map(
+      (it) =>
+        `${[it.section.nrc, ...it.section.extraNrcs].join(', ')}  ·  ${it.title} (Sección ${it.section.section})`,
+    )
+    .join('\n');
 }
 
 /** Solo los números de NRC, separados por coma (para pegar en Banner). */
 export function buildNrcCsv(items: ScheduleItem[]): string {
-  return items.map((it) => it.section.nrc).join(', ');
+  return items
+    .filter((it) => it.section.hasNrc)
+    .flatMap((it) => [it.section.nrc, ...it.section.extraNrcs])
+    .join(', ');
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
@@ -154,112 +163,311 @@ export function downloadText(filename: string, content: string, mime = 'text/pla
 
 // ─── Exportar como imagen (PNG) ────────────────────────────────────
 
-const IMG_START = 8 * 60;
-const IMG_END = 21 * 60 + 30;
-const IMG_PX_PER_MIN = 2.6;
-const IMG_HOUR_COL = 56;
-const IMG_DAY_COL = 190;
-const IMG_HEADER_H = 44;
-const IMG_TOP_PAD = 56;
-const IMG_PAD = 24;
+/** Lienzo lógico 16:9; se dibuja a 2x para que se vea nítido. */
+export const EXPORT_WIDTH = 1600;
+export const EXPORT_HEIGHT = 900;
+export const EXPORT_SCALE = 2;
 
-/** Dibuja la grilla semanal en un <canvas> a alta resolución (para descargar como PNG). */
-export function renderScheduleCanvas(items: ScheduleItem[], offeringLabel: string): HTMLCanvasElement {
-  const colorByCode = buildColorMap(items.map((it) => it.code));
-  const gridHeight = (IMG_END - IMG_START) * IMG_PX_PER_MIN;
-  const width = IMG_PAD * 2 + IMG_HOUR_COL + IMG_DAY_COL * 5;
-  const height = IMG_TOP_PAD + IMG_HEADER_H + gridHeight + IMG_PAD;
+const PAD = 32;
+const HEADER_H = 64;
+const DAY_H = 30;
+const HOUR_COL = 56;
+const LEGEND_W = 420;
+const GAP = 28;
+/** Las tipografías del lienzo son ~1,3 veces las de la grilla en pantalla. */
+const TYPE_SCALE = 1.3;
 
-  const scale = 2; // exporta a 2x para que se vea nítido
-  const canvas = document.createElement('canvas');
-  canvas.width = width * scale;
-  canvas.height = height * scale;
-  const ctx = canvas.getContext('2d')!;
-  ctx.scale(scale, scale);
+export interface ExportLegendRow {
+  key: string;
+  name: string;
+  code: string;
+  nrc: string;
+  badge: string | null;
+}
 
-  // Fondo
-  ctx.fillStyle = '#FAFAF9';
-  ctx.fillRect(0, 0, width, height);
+export interface ExportLayout {
+  width: number;
+  height: number;
+  /** Rango horario recortado: primer bloque − 30 min … último bloque + 30 min. */
+  range: TimeRange;
+  grid: { left: number; top: number; width: number; height: number; dayWidth: number; pxPerMin: number };
+  legend: ExportLegendRow[];
+}
 
-  // Título
-  ctx.fillStyle = '#191917';
-  ctx.font = '600 18px -apple-system, Inter, sans-serif';
-  ctx.fillText('Mi horario', IMG_PAD, 30);
-  ctx.fillStyle = '#6B6B66';
-  ctx.font = '400 12px -apple-system, Inter, sans-serif';
-  ctx.fillText(offeringLabel, IMG_PAD, 46);
-
-  const gridTop = IMG_TOP_PAD + IMG_HEADER_H;
-  const gridLeft = IMG_PAD + IMG_HOUR_COL;
-
-  // Horas
-  ctx.strokeStyle = '#ECEBE8';
-  ctx.fillStyle = '#9C9C96';
-  ctx.font = '400 10px -apple-system, Inter, sans-serif';
-  for (let h = 8; h <= 21; h++) {
-    const y = gridTop + (h * 60 - IMG_START) * IMG_PX_PER_MIN;
-    ctx.fillText(`${h}:00`, IMG_PAD, y + 3);
-    ctx.beginPath();
-    ctx.moveTo(gridLeft, y);
-    ctx.lineTo(gridLeft + IMG_DAY_COL * 5, y);
-    ctx.stroke();
+/** Geometría de la imagen: es pura, así que se prueba sin canvas. */
+export function computeExportLayout(items: ScheduleItem[]): ExportLayout {
+  const range = visibleRange(
+    items.flatMap((it) => it.section.meetings),
+    { pad: 30, snap: 10, minSpan: 240 },
+  );
+  const left = PAD + HOUR_COL;
+  const width = EXPORT_WIDTH - PAD - LEGEND_W - GAP - left;
+  const top = HEADER_H + DAY_H;
+  const height = EXPORT_HEIGHT - PAD - top;
+  const seen = new Set<string>();
+  const legend: ExportLegendRow[] = [];
+  for (const it of items) {
+    const key = it.colorKey ?? it.code;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    legend.push({
+      key,
+      name: it.title,
+      code: it.code,
+      nrc: it.section.hasNrc ? [it.section.nrc, ...it.section.extraNrcs].join(', ') : 'sin NRC',
+      badge: it.badge ?? null,
+    });
   }
-
-  // Columnas de días
-  ctx.strokeStyle = '#DEDCD7';
-  for (let d = 0; d <= 5; d++) {
-    const x = gridLeft + d * IMG_DAY_COL;
-    ctx.beginPath();
-    ctx.moveTo(x, gridTop);
-    ctx.lineTo(x, gridTop + gridHeight);
-    ctx.stroke();
-  }
-  ctx.fillStyle = '#191917';
-  ctx.font = '600 13px -apple-system, Inter, sans-serif';
-  DAYS_SHORT.forEach((label, d) => {
-    const x = gridLeft + d * IMG_DAY_COL + IMG_DAY_COL / 2;
-    ctx.textAlign = 'center';
-    ctx.fillText(label, x, IMG_TOP_PAD + 16);
-  });
-  ctx.textAlign = 'left';
-
-  // Bloques
-  const radius = 8;
-  const roundRect = (x: number, y: number, w: number, h: number, r: number) => {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
+  return {
+    width: EXPORT_WIDTH,
+    height: EXPORT_HEIGHT,
+    range,
+    grid: { left, top, width, height, dayWidth: width / 5, pxPerMin: height / (range.end - range.start) },
+    legend,
   };
+}
 
-  for (const item of items) {
-    const color = SCHEDULE_PALETTE[colorByCode.get(item.code) ?? 0];
-    for (const m of item.section.meetings) {
-      const x = gridLeft + m.day * IMG_DAY_COL + 3;
-      const y = gridTop + (m.start - IMG_START) * IMG_PX_PER_MIN;
-      const w = IMG_DAY_COL - 6;
-      const h = (m.end - m.start) * IMG_PX_PER_MIN;
+const FONT = (weight: number, px: number) => `${weight} ${px}px Inter, -apple-system, 'Segoe UI', sans-serif`;
 
-      ctx.fillStyle = color.bg;
-      ctx.strokeStyle = color.bd;
-      ctx.lineWidth = 1.5;
-      roundRect(x, y, w, h, radius);
-      ctx.fill();
-      ctx.stroke();
+/** Carga las tipografías antes de dibujar: un canvas con la fuente sin cargar sale con la de respaldo. */
+export async function ensureFontsLoaded(): Promise<void> {
+  if (typeof document === 'undefined' || !document.fonts) return;
+  await Promise.all(
+    [400, 500, 600, 700].map((w) => document.fonts.load(`${w} 14px Inter`, 'AÁÉÍÓÚÑaeiou0123456789')),
+  );
+  await document.fonts.ready;
+}
 
-      ctx.fillStyle = color.tx;
-      ctx.font = '600 11px -apple-system, Inter, sans-serif';
-      ctx.fillText(item.code, x + 8, y + 16);
-      ctx.font = '400 10px -apple-system, Inter, sans-serif';
-      ctx.fillText(meetingTypeLabel(m.type), x + 8, y + 30);
-      if (h > 44) {
-        ctx.fillText(`${minutesToHHMM(m.start)}–${minutesToHHMM(m.end)}`, x + 8, y + 44);
+function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+/** Recorta `text` con «…» para que quepa en `maxWidth` (con la fuente ya fijada en el contexto). */
+function fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let s = text;
+  while (s.length > 1 && ctx.measureText(`${s.trimEnd()}…`).width > maxWidth) s = s.slice(0, -1);
+  return `${s.trimEnd()}…`;
+}
+
+/** Parte `text` en hasta `maxLines` líneas; la última lleva «…» si se corta. */
+function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
+  const words = text.split(' ');
+  const lines: string[] = [];
+  let cur = '';
+  for (let i = 0; i < words.length; i++) {
+    const next = cur ? `${cur} ${words[i]}` : words[i];
+    if (ctx.measureText(next).width <= maxWidth || !cur) {
+      cur = next;
+    } else {
+      lines.push(cur);
+      cur = words[i];
+      if (lines.length === maxLines - 1) {
+        cur = words.slice(i).join(' ');
+        break;
       }
     }
   }
+  lines.push(cur);
+  return lines.slice(0, maxLines).map((l, i, arr) => (i === arr.length - 1 ? fitText(ctx, l, maxWidth) : l));
+}
+
+function drawStripes(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string, k: number) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 5.5 * k;
+  const step = 11 * k * Math.SQRT2;
+  for (let d = -h; d < w + h; d += step) {
+    ctx.beginPath();
+    ctx.moveTo(x + d, y + h);
+    ctx.lineTo(x + d + h, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Dibuja el horario en un canvas 16:9 a 2x. Mismos colores, tratamientos por
+ * tipo y jerarquía (nombre > horario > código/tipo) que la grilla, con el rango
+ * horario recortado y una leyenda ramo → código → NRC. Espera a las fuentes.
+ */
+export async function renderScheduleCanvas(
+  items: ScheduleItem[],
+  offeringLabel: string,
+): Promise<HTMLCanvasElement> {
+  await ensureFontsLoaded();
+  const L = computeExportLayout(items);
+  const { grid, range } = L;
+  const colorByCode = assignColors(items.map((it) => it.colorKey ?? it.code));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = L.width * EXPORT_SCALE;
+  canvas.height = L.height * EXPORT_SCALE;
+  const ctx = canvas.getContext('2d')!;
+  ctx.scale(EXPORT_SCALE, EXPORT_SCALE);
+  ctx.textBaseline = 'alphabetic';
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, L.width, L.height);
+
+  // Encabezado
+  const totalSct = items.reduce((s, it) => s + (it.credits || 0), 0);
+  ctx.fillStyle = '#191917';
+  ctx.font = FONT(700, 26);
+  ctx.fillText('Mi horario', PAD, 44);
+  ctx.fillStyle = '#6B6B66';
+  ctx.font = FONT(400, 15);
+  ctx.fillText(`${offeringLabel} · ${items.length} ramos · ${totalSct} SCT`, PAD + 148, 44);
+
+  // Días y líneas de hora
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#191917';
+  ctx.font = FONT(600, 14);
+  DAYS.forEach((day, d) => ctx.fillText(day, grid.left + d * grid.dayWidth + grid.dayWidth / 2, HEADER_H + 20));
+  ctx.textAlign = 'left';
+
+  ctx.strokeStyle = '#ECEBE8';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#9C9C96';
+  ctx.font = FONT(400, 12);
+  for (let t = Math.ceil(range.start / 60) * 60; t <= range.end; t += 60) {
+    const y = grid.top + (t - range.start) * grid.pxPerMin;
+    ctx.fillText(`${t / 60}:00`, PAD, y + 4);
+    ctx.beginPath();
+    ctx.moveTo(grid.left, y);
+    ctx.lineTo(grid.left + grid.width, y);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#DEDCD7';
+  for (let d = 0; d <= 5; d++) {
+    const x = grid.left + d * grid.dayWidth;
+    ctx.beginPath();
+    ctx.moveTo(x, grid.top);
+    ctx.lineTo(x, grid.top + grid.height);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#DEDCD7';
+  roundRectPath(ctx, grid.left, grid.top, grid.width, grid.height, 6);
+  ctx.stroke();
+
+  // Bloques
+  const k = TYPE_SCALE;
+  for (const item of items) {
+    const color = SCHEDULE_PALETTE[colorByCode.get(item.colorKey ?? item.code) ?? 0];
+    for (const m of item.section.meetings) {
+      const paint = blockPaint(color, meetingKind(m.type));
+      const x = grid.left + m.day * grid.dayWidth + 3;
+      const y = grid.top + (m.start - range.start) * grid.pxPerMin + 1;
+      const w = grid.dayWidth - 6;
+      const h = (m.end - m.start) * grid.pxPerMin - 2;
+
+      ctx.save();
+      roundRectPath(ctx, x, y, w, h, 7);
+      ctx.fillStyle = paint.fill;
+      ctx.fill();
+      ctx.clip();
+      if (paint.stripes) drawStripes(ctx, x, y, w, h, paint.stripes, k);
+      ctx.restore();
+      ctx.strokeStyle = paint.border;
+      ctx.lineWidth = paint.borderWidth;
+      roundRectPath(ctx, x + paint.borderWidth / 2, y + paint.borderWidth / 2, w - paint.borderWidth, h - paint.borderWidth, 7);
+      ctx.stroke();
+
+      // Contenido: misma prioridad y mismas reglas que la grilla.
+      const layout = blockLayout(h, Boolean(item.badge), k);
+      const px = x + paint.borderWidth + 7;
+      const innerW = w - 2 * (paint.borderWidth + 7);
+      let cy = y + paint.borderWidth + 4 * k;
+      ctx.fillStyle = paint.text;
+      if (layout.showBadge && item.badge) {
+        ctx.font = FONT(700, 8 * k);
+        ctx.fillText(fitText(ctx, item.badge.toUpperCase(), innerW), px, cy + 8 * k);
+        cy += 10 * k;
+      }
+      ctx.font = FONT(600, 10 * k);
+      for (const line of wrapText(ctx, item.title, innerW, layout.nameLines)) {
+        ctx.fillText(line, px, cy + 9 * k);
+        cy += 11 * k;
+      }
+      if (layout.showTime) {
+        ctx.font = FONT(400, 9 * k);
+        ctx.fillText(timeRange(m.start, m.end), px, cy + 9 * k);
+        cy += 11 * k;
+      }
+      if (layout.showFooter) {
+        const chip = meetingTypeShort(m.type).toUpperCase();
+        ctx.font = FONT(700, 8 * k);
+        const chipW = ctx.measureText(chip).width + 10;
+        const baseY = y + h - paint.borderWidth - 4 * k;
+        ctx.fillStyle = paint.chipFill;
+        roundRectPath(ctx, x + w - paint.borderWidth - 7 - chipW, baseY - 11 * k, chipW, 12 * k, 3);
+        ctx.fill();
+        ctx.fillStyle = paint.chipText;
+        ctx.fillText(chip, x + w - paint.borderWidth - 7 - chipW + 5, baseY - 2 * k);
+        ctx.fillStyle = paint.text;
+        ctx.font = FONT(400, 9 * k);
+        ctx.fillText(fitText(ctx, item.code, innerW - chipW - 6), px, baseY - 2 * k);
+      }
+    }
+  }
+
+  // Leyenda: ramo → código → NRC
+  const lx = L.width - PAD - LEGEND_W;
+  ctx.fillStyle = '#191917';
+  ctx.font = FONT(700, 15);
+  ctx.fillText('Ramos y NRC', lx, grid.top - 8);
+  const keyH = 74;
+  const availH = grid.height - keyH;
+  const rowH = Math.min(58, availH / Math.max(L.legend.length, 1));
+  L.legend.forEach((row, i) => {
+    const ry = grid.top + i * rowH;
+    const color = SCHEDULE_PALETTE[colorByCode.get(row.key) ?? 0];
+    ctx.fillStyle = color.solid;
+    roundRectPath(ctx, lx, ry + 4, 14, 14, 4);
+    ctx.fill();
+    ctx.fillStyle = '#191917';
+    ctx.font = FONT(600, 14);
+    ctx.fillText(fitText(ctx, row.name, LEGEND_W - 26), lx + 26, ry + 17);
+    ctx.fillStyle = '#6B6B66';
+    ctx.font = FONT(400, 12);
+    const sub = `${row.badge ? `${row.badge} · ` : ''}${row.code} · NRC ${row.nrc}`;
+    ctx.fillText(fitText(ctx, sub, LEGEND_W - 26), lx + 26, ry + 35);
+  });
+
+  // Clave de tratamientos por tipo
+  const ky = grid.top + grid.height - keyH + 18;
+  ctx.fillStyle = '#9C9C96';
+  ctx.font = FONT(600, 11);
+  ctx.fillText('TIPO DE REUNIÓN', lx, ky);
+  const sample = SCHEDULE_PALETTE[0];
+  (['class', 'ayud', 'lab'] as const).forEach((kind, i) => {
+    const p = blockPaint(sample, kind);
+    const sx = lx + i * 134;
+    ctx.save();
+    roundRectPath(ctx, sx, ky + 10, 22, 16, 4);
+    ctx.fillStyle = p.fill;
+    ctx.fill();
+    ctx.clip();
+    if (p.stripes) drawStripes(ctx, sx, ky + 10, 22, 16, p.stripes, 0.8);
+    ctx.restore();
+    ctx.strokeStyle = p.border;
+    ctx.lineWidth = Math.min(p.borderWidth, 2);
+    roundRectPath(ctx, sx, ky + 10, 22, 16, 4);
+    ctx.stroke();
+    ctx.fillStyle = '#6B6B66';
+    ctx.font = FONT(400, 12);
+    ctx.fillText(kind === 'class' ? 'Clase' : kind === 'ayud' ? 'Ayudantía' : 'Laboratorio', sx + 30, ky + 23);
+  });
 
   return canvas;
 }

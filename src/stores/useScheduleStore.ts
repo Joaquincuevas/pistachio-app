@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { Offering } from '@/lib/schedule';
+import { upgradeOffering, type Offering } from '@/lib/schedule';
 
 interface ScheduleState {
   /** Horario oficial parseado del Excel que sube el alumno. */
@@ -35,6 +35,19 @@ export const useScheduleStore = create<ScheduleState>()(
         }),
       setSelection: (selection) => set({ selection }),
     }),
-    { name: 'pistachio:schedule' },
+    {
+      name: 'pistachio:schedule',
+      // v2: las secciones guardan planes, LC y NRC reales. Un horario guardado
+      // por la versión anterior se completa con valores por defecto.
+      version: 2,
+      migrate: (persisted) => {
+        const state = persisted as Partial<ScheduleState> | undefined;
+        return {
+          ...state,
+          offering: state?.offering ? upgradeOffering(state.offering) : null,
+          selection: state?.selection ?? {},
+        } as ScheduleState;
+      },
+    },
   ),
 );
