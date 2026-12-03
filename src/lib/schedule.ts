@@ -349,26 +349,3 @@ export function listOfferedCourses(byCode: Record<string, Section[]>): OfferedCo
     .map(([code, sections]) => ({ code, title: sections[0]?.title ?? code }))
     .sort((a, b) => a.title.localeCompare(b.title));
 }
-
-// ─── Legado (se retira en los commits siguientes) ──────────────────
-
-// ─── Colores compartidos (grilla e imagen exportada) ─────────────
-
-/** Paleta suave por ramo (bg / borde / texto), en el lenguaje de la app. */
-export const SCHEDULE_PALETTE = [
-  { bg: '#EAF2ED', bd: '#4A7C59', tx: '#2F5A3F' },
-  { bg: '#E6F0FB', bd: '#4A90E2', tx: '#245B8F' },
-  { bg: '#F5EFE3', bd: '#C9A24B', tx: '#7A5F1E' },
-  { bg: '#F3E9F7', bd: '#9B6DC0', tx: '#5F3D7A' },
-  { bg: '#FBEEE9', bd: '#D8814F', tx: '#8A4A2A' },
-  { bg: '#E7F4F0', bd: '#2FA98A', tx: '#1C6B57' },
-];
-
-/** Asigna un color estable por código de ramo, en orden de aparición. */
-export function buildColorMap(codes: string[]): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const code of codes) {
-    if (!map.has(code)) map.set(code, map.size % SCHEDULE_PALETTE.length);
-  }
-  return map;
-}

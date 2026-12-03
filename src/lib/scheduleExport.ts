@@ -1,12 +1,12 @@
 import {
-  buildColorMap,
   DAYS_SHORT,
+  meetingKind,
   meetingTypeLabel,
   minutesToHHMM,
-  SCHEDULE_PALETTE,
   type Offering,
   type Section,
 } from './schedule';
+import { assignColors, blockPaint, SCHEDULE_PALETTE } from './scheduleColors';
 
 /**
  * Exportar el horario armado: copiar los NRC para la toma de ramos real,
@@ -174,7 +174,7 @@ const IMG_PAD = 24;
 
 /** Dibuja la grilla semanal en un <canvas> a alta resolución (para descargar como PNG). */
 export function renderScheduleCanvas(items: ScheduleItem[], offeringLabel: string): HTMLCanvasElement {
-  const colorByCode = buildColorMap(items.map((it) => it.code));
+  const colorByCode = assignColors(items.map((it) => it.code));
   const gridHeight = (IMG_END - IMG_START) * IMG_PX_PER_MIN;
   const width = IMG_PAD * 2 + IMG_HOUR_COL + IMG_DAY_COL * 5;
   const height = IMG_TOP_PAD + IMG_HEADER_H + gridHeight + IMG_PAD;
@@ -247,19 +247,20 @@ export function renderScheduleCanvas(items: ScheduleItem[], offeringLabel: strin
   for (const item of items) {
     const color = SCHEDULE_PALETTE[colorByCode.get(item.code) ?? 0];
     for (const m of item.section.meetings) {
+      const paint = blockPaint(color, meetingKind(m.type));
       const x = gridLeft + m.day * IMG_DAY_COL + 3;
       const y = gridTop + (m.start - IMG_START) * IMG_PX_PER_MIN;
       const w = IMG_DAY_COL - 6;
       const h = (m.end - m.start) * IMG_PX_PER_MIN;
 
-      ctx.fillStyle = color.bg;
-      ctx.strokeStyle = color.bd;
-      ctx.lineWidth = 1.5;
+      ctx.fillStyle = paint.fill;
+      ctx.strokeStyle = paint.border;
+      ctx.lineWidth = paint.borderWidth;
       roundRect(x, y, w, h, radius);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = color.tx;
+      ctx.fillStyle = paint.text;
       ctx.font = '600 11px -apple-system, Inter, sans-serif';
       ctx.fillText(item.code, x + 8, y + 16);
       ctx.font = '400 10px -apple-system, Inter, sans-serif';

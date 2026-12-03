@@ -1,12 +1,6 @@
 import { useMemo } from 'react';
-import {
-  buildColorMap,
-  DAYS_SHORT,
-  meetingTypeLabel,
-  minutesToHHMM,
-  SCHEDULE_PALETTE,
-  type Section,
-} from '@/lib/schedule';
+import { DAYS_SHORT, meetingKind, meetingTypeLabel, minutesToHHMM, type Section } from '@/lib/schedule';
+import { assignColors, blockPaint, paintBackground, SCHEDULE_PALETTE } from '@/lib/scheduleColors';
 
 const START = 8 * 60; // 08:00
 const END = 21 * 60 + 30; // 21:30
@@ -32,7 +26,7 @@ interface Block extends GridItem {
 /** Cuadrícula semanal (lun-vie) con los bloques de las secciones elegidas. */
 export function WeekGrid({ items }: { items: GridItem[] }) {
   const { blocks, colorByCode } = useMemo(() => {
-    const colorByCode = buildColorMap(items.map((it) => it.code));
+    const colorByCode = assignColors(items.map((it) => it.code));
     const flat: Block[] = [];
     for (const it of items) {
       for (const m of it.section.meetings) {
@@ -95,7 +89,7 @@ export function WeekGrid({ items }: { items: GridItem[] }) {
               {blocks
                 .filter((b) => b.day === day)
                 .map((b, i) => {
-                  const c = SCHEDULE_PALETTE[colorByCode.get(b.code) ?? 0];
+                  const paint = blockPaint(SCHEDULE_PALETTE[colorByCode.get(b.code) ?? 0], meetingKind(b.type));
                   const top = (b.start - START) * PX_PER_MIN;
                   const h = (b.end - b.start) * PX_PER_MIN;
                   return (
@@ -105,9 +99,9 @@ export function WeekGrid({ items }: { items: GridItem[] }) {
                       style={{
                         top,
                         height: h,
-                        background: b.conflict ? 'rgb(var(--c-danger-light))' : c.bg,
-                        color: b.conflict ? 'rgb(var(--c-danger))' : c.tx,
-                        border: `1px solid ${b.conflict ? 'rgb(var(--c-danger))' : c.bd}`,
+                        background: b.conflict ? 'rgb(var(--c-danger-light))' : paintBackground(paint),
+                        color: b.conflict ? 'rgb(var(--c-danger))' : paint.text,
+                        border: `${paint.borderWidth}px solid ${b.conflict ? 'rgb(var(--c-danger))' : paint.border}`,
                       }}
                       title={`${b.short} · ${meetingTypeLabel(b.type)} · ${minutesToHHMM(b.start)}-${minutesToHHMM(b.end)}${b.room ? ` · ${b.room}` : ''}`}
                     >
