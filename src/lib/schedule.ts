@@ -1,5 +1,6 @@
 import type { CourseStatus, Plan } from '@/types';
 import { analyzePlan, eligibleCourses, type Term } from './advisor';
+import { stripAccents } from './scheduleText';
 
 /**
  * Horario oficial del próximo semestre (el Excel que la Facultad sube a Canvas).
@@ -91,9 +92,6 @@ export interface Offering {
 }
 
 const norm = (v: unknown) => (v == null ? '' : String(v).trim());
-
-/** Mayúsculas y sin tildes: para comparar encabezados y títulos. */
-export const stripAccents = (s: string): string => s.normalize('NFD').replace(/[̀-ͯ]/g, '');
 
 const headerKey = (v: unknown) => stripAccents(norm(v)).toUpperCase();
 
