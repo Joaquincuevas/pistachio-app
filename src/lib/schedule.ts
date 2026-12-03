@@ -4,8 +4,8 @@ import { analyzePlan, eligibleCourses, type Term } from './advisor';
 /**
  * Horario oficial del próximo semestre (el Excel que la Facultad sube a Canvas).
  * Se parsea en el navegador: el alumno sube su archivo y todo se maneja local,
- * sin servidor ni API. Cruzándolo con la malla, el asistente recomienda ramos
- * que de verdad se dictan y arma un horario sin topes.
+ * sin servidor ni API. El cruce con la malla vive en `scheduleMatch.ts` y el
+ * armado sin topes en `scheduleSolver.ts`.
  */
 
 export const DAYS = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes'] as const;
@@ -15,8 +15,11 @@ export const DAYS_SHORT = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie'] as const;
  * Tipos de reunión que ocupan un bloque semanal recurrente: clases, ayudantías
  * y laboratorios/talleres (presencial u online). PRBA (pruebas) y EXAM son
  * fechas puntuales, no bloques semanales, y se excluyen a propósito.
+ *
+ * La leyenda del Excel dice "LABT" pero la columna trae "LAB/TALLER": se
+ * aceptan ambos (y "LAB" por si la Facultad lo abrevia).
  */
-const WEEKLY_TYPES = new Set(['CLAS', 'OLIN', 'AYUD', 'AYON', 'LAB/TALLER', 'LABT']);
+const WEEKLY_TYPES = new Set(['CLAS', 'OLIN', 'AYUD', 'AYON', 'LAB/TALLER', 'LABT', 'LAB']);
 
 /** Nombre legible por tipo de reunión, para mostrar en la grilla y el .ics. */
 export const MEETING_TYPE_LABELS: Record<string, string> = {
@@ -26,9 +29,19 @@ export const MEETING_TYPE_LABELS: Record<string, string> = {
   AYON: 'Ayudantía online',
   'LAB/TALLER': 'Laboratorio',
   LABT: 'Laboratorio',
+  LAB: 'Laboratorio',
 };
 
 export const meetingTypeLabel = (type: string): string => MEETING_TYPE_LABELS[type] ?? type;
+
+/** Familia visual de una reunión: define el tratamiento (relleno / claro / rayado). */
+export type MeetingKind = 'class' | 'ayud' | 'lab';
+
+export function meetingKind(type: string): MeetingKind {
+  if (type === 'CLAS' || type === 'OLIN') return 'class';
+  if (type === 'AYUD' || type === 'AYON') return 'ayud';
+  return 'lab';
+}
 
 export interface Meeting {
   /** 0 = lunes … 4 = viernes. */
@@ -44,13 +57,25 @@ export interface Meeting {
 }
 
 export interface Section {
-  /** Identificador único de la sección en el sistema (Banner). */
+  /**
+   * Identificador de la sección: el NRC del sistema (Banner) o, si el Excel
+   * trae "sin NRC asociado"/"CREAR", un id sintético `CÓDIGO-SECC`.
+   */
   nrc: string;
+  /** ¿`nrc` es un NRC real (numérico) que se pueda inscribir? */
+  hasNrc: boolean;
+  /** Otros NRC con el mismo (código, sección), p. ej. un laboratorio con NRC aparte. */
+  extraNrcs: string[];
   /** Código del ramo, ej. "IOC5206" (coincide con el id del catálogo). */
   code: string;
   title: string;
   section: string;
   professor: string;
+  /** Código de liga (LC): agrupa secciones cruzadas entre planes, ej. "IN00". */
+  lc: string | null;
+  /** Años de plan de estudios a los que aplica (vacío = todos). Ej. ["2026","2023"]. */
+  plans: string[];
+  /** Solo CLAS/AYUD/LAB semanales; PRBA y EXAM no entran. */
   meetings: Meeting[];
 }
 
@@ -66,6 +91,11 @@ export interface Offering {
 }
 
 const norm = (v: unknown) => (v == null ? '' : String(v).trim());
+
+/** Mayúsculas y sin tildes: para comparar encabezados y títulos. */
+export const stripAccents = (s: string): string => s.normalize('NFD').replace(/[̀-ͯ]/g, '');
+
+const headerKey = (v: unknown) => stripAccents(norm(v)).toUpperCase();
 
 /** "8:30-10:20" → { start: 510, end: 620 }. Devuelve null si no calza. */
 function parseTimeRange(raw: string): { start: number; end: number } | null {
@@ -99,70 +129,152 @@ function termLabel(term: string): string {
 }
 
 /**
- * Parsea el Excel de horario (hoja "HORARIO") en el navegador. Carga SheetJS de
- * forma diferida para no engordar el bundle inicial.
+ * Convierte la columna PLAN DE ESTUDIO a un conjunto de años. El Excel la trae
+ * sucia: "2027", "PE2027", "PE2026-PE2023", "PE2026, PE2023", "PE2027-PE2026-PE2023"
+ * o vacía. Vacía → conjunto vacío, que significa "aplica a todos los planes".
  */
-export async function parseHorario(data: ArrayBuffer, fileName: string): Promise<Offering> {
-  const XLSX = await import('xlsx');
-  const wb = XLSX.read(data, { type: 'array' });
-  const sheetName = wb.SheetNames.find((n) => n.toUpperCase().includes('HORARIO')) ?? wb.SheetNames[0];
-  const ws = wb.Sheets[sheetName];
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: null, raw: false });
+export function parsePlanSet(raw: unknown): string[] {
+  const years = new Set<string>();
+  for (const m of norm(raw).toUpperCase().matchAll(/(?:PE)?\s*(\d{4})/g)) years.add(m[1]);
+  return [...years];
+}
 
-  const headerRow = rows.findIndex(
-    (r) => Array.isArray(r) && r.includes('NRC') && r.includes('MATERIA') && r.includes('SECC.'),
-  );
+/**
+ * Años de plan que cubren el plan activo del alumno (`ici-pe2026-datos` → 2026).
+ * El PE 2022 se revisó en 2023 y el Excel lo rotula "PE2023", así que ambos valen.
+ * Devuelve [] si no se reconoce el año (= no filtrar).
+ */
+export function userPlanYears(planId: string | undefined | null): string[] {
+  const m = planId?.match(/pe(\d{4})/i);
+  if (!m) return [];
+  return m[1] === '2022' ? ['2022', '2023'] : [m[1]];
+}
+
+/** ¿La sección aplica al plan del alumno? Sin dato de plan en alguno de los lados = sí. */
+export function sectionAppliesToPlan(section: Pick<Section, 'plans'>, years: string[]): boolean {
+  const plans = section.plans ?? [];
+  if (plans.length === 0 || years.length === 0) return true;
+  return plans.some((p) => years.includes(p));
+}
+
+const isNumericNrc = (nrc: string) => /^\d+$/.test(nrc);
+
+/**
+ * Convierte las filas crudas de la hoja HORARIO en un `Offering`. Una fila es
+ * una reunión de un día; varias filas comparten NRC. Se agrupa por (código,
+ * sección) para que CLAS + AYUD + LAB de una misma sección viajen juntos: al
+ * elegir una sección se toman todas sus reuniones.
+ */
+export function parseHorarioRows(rows: unknown[][], fileName: string): Offering {
+  const headerRow = rows.findIndex((r) => {
+    if (!Array.isArray(r)) return false;
+    const keys = r.map(headerKey);
+    return keys.includes('NRC') && keys.includes('MATERIA') && keys.includes('SECC.');
+  });
   if (headerRow < 0) {
     throw new Error('No reconozco este archivo. Sube el Excel de horario oficial de la Facultad.');
   }
-  const header = rows[headerRow] as unknown[];
   const col: Record<string, number> = {};
-  header.forEach((c, i) => {
-    if (c != null) col[String(c).trim()] = i;
+  (rows[headerRow] as unknown[]).forEach((c, i) => {
+    if (c != null) col[headerKey(c)] = i;
   });
-  const need = ['NRC', 'MATERIA', 'CURSO', 'SECC.', 'TITULO', 'TIPO DE REUNION'];
-  for (const k of need) {
+  for (const k of ['NRC', 'MATERIA', 'CURSO', 'SECC.', 'TITULO', 'TIPO DE REUNION']) {
     if (col[k] == null) throw new Error('El archivo no tiene el formato esperado del horario.');
   }
-  const dayCols = ['Lunes', 'Martes', 'Miercoles', 'Jueves', 'Viernes'].map((d) => col[d]);
+  const cell = (row: unknown[], key: string) => (col[key] != null ? norm(row[col[key]]) : '');
+  const dayCols = ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES'].map((d) => col[d]);
 
-  const sections = new Map<string, Section>();
+  interface Draft {
+    section: Section;
+    nrcs: string[];
+    classNrc: string | null;
+  }
+  const drafts = new Map<string, Draft>();
+
   for (let r = headerRow + 1; r < rows.length; r++) {
-    const row = rows[r] as unknown[];
+    const row = rows[r];
     if (!Array.isArray(row)) continue;
-    const nrc = norm(row[col['NRC']]);
+    const nrc = cell(row, 'NRC');
     if (!nrc) continue;
-    const code = (norm(row[col['MATERIA']]) + norm(row[col['CURSO']])).toUpperCase();
-    if (!sections.has(nrc)) {
-      sections.set(nrc, {
-        nrc,
-        code,
-        title: norm(row[col['TITULO']]),
-        section: norm(row[col['SECC.']]),
-        professor: norm(row[col['PROFESOR']]),
-        meetings: [],
-      });
+    // Los códigos de curso traen ceros a la izquierda ("0031"); si Excel los
+    // entregó como número, se restituyen.
+    const curso = cell(row, 'CURSO');
+    const code = (cell(row, 'MATERIA') + (/^\d{1,3}$/.test(curso) ? curso.padStart(4, '0') : curso)).toUpperCase();
+    const secc = cell(row, 'SECC.');
+    // Con NRC real, (código, sección) identifica la sección. Los pseudo-NRC
+    // ("CREAR", "sin NRC asociado") no identifican nada: "DOCIXXX" sección 1
+    // agrupa varios ramos de postgrado distintos, así que ahí también cuenta el título.
+    const key = isNumericNrc(nrc) ? `${code}#${secc}` : `${code}#${secc}#${cell(row, 'TITULO')}`;
+
+    let d = drafts.get(key);
+    if (!d) {
+      d = {
+        section: {
+          nrc: '',
+          hasNrc: false,
+          extraNrcs: [],
+          code,
+          title: cell(row, 'TITULO'),
+          section: secc,
+          professor: '',
+          lc: null,
+          plans: [],
+          meetings: [],
+        },
+        nrcs: [],
+        classNrc: null,
+      };
+      drafts.set(key, d);
     }
-    const type = norm(row[col['TIPO DE REUNION']]).toUpperCase();
+    const s = d.section;
+    if (isNumericNrc(nrc) && !d.nrcs.includes(nrc)) d.nrcs.push(nrc);
+    s.lc ??= cell(row, 'LC') || null;
+    for (const p of parsePlanSet(cell(row, 'PLAN DE ESTUDIO'))) if (!s.plans.includes(p)) s.plans.push(p);
+    const prof = cell(row, 'PROFESOR');
+    if (!s.professor && prof) s.professor = prof;
+
+    const type = cell(row, 'TIPO DE REUNION').toUpperCase();
     if (!WEEKLY_TYPES.has(type)) continue;
-    const room = col['SALA'] != null ? norm(row[col['SALA']]) : '';
-    const startDate = col['INICIO'] != null ? parseDDMMYYYY(norm(row[col['INICIO']])) : null;
-    const endDate = col['FIN'] != null ? parseDDMMYYYY(norm(row[col['FIN']])) : null;
-    for (let d = 0; d < 5; d++) {
-      const ci = dayCols[d];
+    if (meetingKind(type) === 'class' && isNumericNrc(nrc)) d.classNrc ??= nrc;
+    const room = cell(row, 'SALA');
+    const startDate = parseDDMMYYYY(cell(row, 'INICIO'));
+    const endDate = parseDDMMYYYY(cell(row, 'FIN'));
+    for (let day = 0; day < 5; day++) {
+      const ci = dayCols[day];
       if (ci == null) continue;
       const range = parseTimeRange(norm(row[ci]));
-      if (range) sections.get(nrc)!.meetings.push({ day: d, ...range, type, room, startDate, endDate });
+      if (range) s.meetings.push({ day, ...range, type, room, startDate, endDate });
     }
   }
 
-  const list = [...sections.values()];
-  const byCourse: Record<string, Section[]> = {};
-  for (const s of list) {
-    (byCourse[s.code] ??= []).push(s);
+  const list: Section[] = [];
+  const syntheticUsed = new Map<string, number>();
+  for (const d of drafts.values()) {
+    const s = d.section;
+    // NRC principal: el de la clase, si existe; si no, el primero real. Sin NRC
+    // real ("sin NRC asociado", "CREAR") se usa un id sintético estable.
+    const main = d.classNrc ?? d.nrcs[0] ?? null;
+    s.hasNrc = main != null;
+    if (main) {
+      s.nrc = main;
+    } else {
+      const base = `${s.code}-${s.section}`;
+      const n = syntheticUsed.get(base) ?? 0;
+      syntheticUsed.set(base, n + 1);
+      s.nrc = n === 0 ? base : `${base}~${n + 1}`;
+    }
+    s.extraNrcs = d.nrcs.filter((n) => n !== main);
+    s.meetings.sort((a, b) => a.day - b.day || a.start - b.start);
+    list.push(s);
   }
 
-  const term = (fileName.match(/(\d{6})/)?.[1]) ?? '';
+  const byCourse: Record<string, Section[]> = {};
+  for (const s of list) (byCourse[s.code] ??= []).push(s);
+  for (const secs of Object.values(byCourse)) {
+    secs.sort((a, b) => Number(a.section) - Number(b.section) || a.section.localeCompare(b.section));
+  }
+
+  const term = fileName.match(/(\d{6})/)?.[1] ?? '';
   return {
     term,
     label: term ? termLabel(term) : 'Próximo semestre',
@@ -173,15 +285,77 @@ export async function parseHorario(data: ArrayBuffer, fileName: string): Promise
   };
 }
 
-// ─── Detección de topes y armado de horario ─────────────────────
+/**
+ * Parsea el Excel de horario (hoja "HORARIO") en el navegador. Carga SheetJS de
+ * forma diferida para no engordar el bundle inicial.
+ */
+export async function parseHorario(data: ArrayBuffer, fileName: string): Promise<Offering> {
+  const XLSX = await import('xlsx');
+  const wb = XLSX.read(data, { type: 'array' });
+  const sheetName = wb.SheetNames.find((n) => n.toUpperCase().includes('HORARIO')) ?? wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheetName], {
+    header: 1,
+    defval: null,
+    raw: false,
+  });
+  return parseHorarioRows(rows, fileName);
+}
 
-const overlap = (a: Meeting, b: Meeting) =>
-  a.day === b.day && a.start < b.end && b.start < a.end;
+/**
+ * Normaliza un horario guardado por una versión anterior (sin `plans`, `lc`,
+ * `hasNrc`…) para que el resto del código pueda asumir el modelo actual.
+ */
+export function upgradeOffering(offering: Offering): Offering {
+  const fix = (s: Section): Section => ({
+    ...s,
+    hasNrc: s.hasNrc ?? isNumericNrc(s.nrc),
+    extraNrcs: s.extraNrcs ?? [],
+    lc: s.lc ?? null,
+    plans: s.plans ?? [],
+  });
+  const sections = offering.sections.map(fix);
+  const byCourse: Record<string, Section[]> = {};
+  for (const s of sections) (byCourse[s.code] ??= []).push(s);
+  return { ...offering, sections, byCourse };
+}
+
+// ─── Detección de topes ─────────────────────────────────────────
+
+const overlap = (a: Meeting, b: Meeting) => a.day === b.day && a.start < b.end && b.start < a.end;
 
 /** ¿Dos secciones chocan en algún bloque semanal? */
 export function sectionsConflict(a: Section, b: Section): boolean {
   return a.meetings.some((m) => b.meetings.some((n) => overlap(m, n)));
 }
+
+/** ¿La sección `s` choca con alguna de las ya elegidas? */
+export function conflictsWith(s: Section, chosen: Section[]): boolean {
+  return chosen.some((c) => c.nrc !== s.nrc && sectionsConflict(s, c));
+}
+
+/** ¿La sección trae clase (CLAS/OLIN)? Hay ramos que solo publican LAB/TALLER. */
+export function sectionHasClass(s: Section): boolean {
+  return s.meetings.some((m) => meetingKind(m.type) === 'class');
+}
+
+export interface OfferedCourse {
+  code: string;
+  title: string;
+}
+
+/**
+ * Todos los ramos que aparecen en el horario subido (un registro por código),
+ * sin filtrar por la malla del alumno. Sirve para la búsqueda libre: minors y
+ * otros cupos "slot" se satisfacen con un ramo real cuyo código no calza con el
+ * id del slot (ELE1, MINOR2…).
+ */
+export function listOfferedCourses(offering: Offering): OfferedCourse[] {
+  return Object.entries(offering.byCourse)
+    .map(([code, sections]) => ({ code, title: sections[0]?.title ?? code }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
+// ─── Legado (se retira en los commits siguientes) ──────────────────
 
 export interface ScheduledCourse {
   code: string;
@@ -197,11 +371,6 @@ export interface AutoSchedule {
   totalSct: number;
   /** Ramos elegibles y ofrecidos que no cupieron sin tope de horario. */
   unschedulable: { code: string; title: string }[];
-}
-
-/** ¿La sección `s` choca con alguna de las ya elegidas? */
-export function conflictsWith(s: Section, chosen: Section[]): boolean {
-  return chosen.some((c) => c.nrc !== s.nrc && sectionsConflict(s, c));
 }
 
 /**
@@ -251,24 +420,6 @@ export function buildAutoSchedule(
 /** Cuántos ramos del plan del alumno se dictan el próximo semestre. */
 export function offeredCountForPlan(plan: Plan, offering: Offering): number {
   return plan.courses.filter((c) => !c.isSlot && offering.byCourse[c.id]?.length).length;
-}
-
-export interface OfferedCourse {
-  code: string;
-  title: string;
-}
-
-/**
- * Todos los ramos que aparecen en el horario subido (un registro por código),
- * sin filtrar por la malla del alumno. Sirve para la búsqueda libre: minors,
- * electivos y otros cupos "slot" de la malla se satisfacen con un ramo real
- * cuyo código no calza exacto con el id del slot (ELE1, MINOR2…), así que la
- * única forma de agregarlos es dejar buscar en todo el horario oficial.
- */
-export function listOfferedCourses(offering: Offering): OfferedCourse[] {
-  return Object.entries(offering.byCourse)
-    .map(([code, sections]) => ({ code, title: sections[0]?.title ?? code }))
-    .sort((a, b) => a.title.localeCompare(b.title));
 }
 
 // ─── Colores compartidos (grilla e imagen exportada) ─────────────
