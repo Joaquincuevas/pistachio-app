@@ -175,7 +175,13 @@ export function Horario() {
     }
   }
 
-  const gridItems = selected.map((c) => ({ code: c.key, short: c.code, section: c.section }));
+  const gridItems = selected.map((c) => ({
+    code: c.key,
+    short: c.code,
+    title: c.title,
+    badge: c.badge,
+    section: c.section,
+  }));
 
   const advice = analyzePlan(plan, statuses, term);
   const report = buildNoMatchReport(match, statuses, term);
